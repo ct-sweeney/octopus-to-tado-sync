@@ -1,13 +1,18 @@
 import argparse
 import asyncio
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_FLOOR
+from zoneinfo import ZoneInfo
 from urllib.parse import quote
+
 
 import requests
 from playwright.async_api import async_playwright
 from PyTado.interface import Tado
 from requests.auth import HTTPBasicAuth
+
+
 
 
 def call_tado_method(tado, *method_names, **kwargs):
@@ -17,9 +22,12 @@ def call_tado_method(tado, *method_names, **kwargs):
         if callable(method):
             return method(**kwargs)
 
+
     raise AttributeError(
         f"None of the Tado methods exist on the client: {', '.join(method_names)}"
     )
+
+
 
 
 def parse_api_date(value):
@@ -27,17 +35,23 @@ def parse_api_date(value):
     if value is None:
         return None
 
+
     if isinstance(value, datetime):
         return value.date()
 
+
     if isinstance(value, date):
         return value
+
 
     if isinstance(value, str):
         normalized_value = value.replace("Z", "+00:00")
         return datetime.fromisoformat(normalized_value).date()
 
+
     raise TypeError(f"Unsupported date value: {value!r}")
+
+
 
 
 def format_api_date(value):
@@ -45,12 +59,16 @@ def format_api_date(value):
     return parse_api_date(value).isoformat()
 
 
+
+
 def fetch_paginated_results(url, api_key):
     """Fetch all results from a paginated Octopus endpoint."""
     results = []
 
+
     while url:
         response = requests.get(url, auth=HTTPBasicAuth(api_key, ""), timeout=30)
+
 
         if response.status_code != 200:
             raise RuntimeError(
@@ -58,11 +76,15 @@ def fetch_paginated_results(url, api_key):
                 f"Status code: {response.status_code}, Message: {response.text}"
             )
 
+
         payload = response.json()
         results.extend(payload.get("results", []))
         url = payload.get("next")
 
+
     return results
+
+
 
 
 def get_octopus_account_details(api_key, account_number):
@@ -70,13 +92,17 @@ def get_octopus_account_details(api_key, account_number):
     url = f"https://api.octopus.energy/v1/accounts/{account_number}/"
     response = requests.get(url, auth=HTTPBasicAuth(api_key, ""), timeout=30)
 
+
     if response.status_code != 200:
         raise RuntimeError(
             "Failed to retrieve Octopus account details. "
             f"Status code: {response.status_code}, Message: {response.text}"
         )
 
+
     return response.json()
+
+
 
 
 def derive_product_code_from_tariff_code(tariff_code):
@@ -85,22 +111,28 @@ def derive_product_code_from_tariff_code(tariff_code):
     if len(parts) <= 2:
         return tariff_code
 
+
     product_parts = parts[2:]
     if product_parts and len(product_parts[-1]) == 1 and product_parts[-1].isalpha():
         product_parts = product_parts[:-1]
 
+
     return "-".join(product_parts)
+
+
 
 
 def get_octopus_gas_agreements(account_details, mprn, gas_serial_number):
     """Extract matching gas agreements from Octopus account details."""
     matching_agreements = []
 
+
     for property_info in account_details.get("properties", []):
         for gas_meter_point in property_info.get("gas_meter_points", []):
             meter_point_mprn = gas_meter_point.get("mprn")
             if mprn and meter_point_mprn != mprn:
                 continue
+
 
             meters = gas_meter_point.get("meters", [])
             if gas_serial_number:
@@ -112,9 +144,13 @@ def get_octopus_gas_agreements(account_details, mprn, gas_serial_number):
                 if serial_numbers and gas_serial_number not in serial_numbers:
                     continue
 
+
             matching_agreements.extend(gas_meter_point.get("agreements", []))
 
+
     return matching_agreements
+
+
 
 
 def get_octopus_standard_unit_rates(api_key, product_code, tariff_code):
@@ -127,22 +163,28 @@ def get_octopus_standard_unit_rates(api_key, product_code, tariff_code):
     return fetch_paginated_results(url, api_key)
 
 
+
+
 def build_octopus_tariff_periods(agreement, unit_rates):
     """Convert Octopus unit-rate records into Tado-friendly tariff periods."""
     agreement_start = parse_api_date(agreement.get("valid_from")) or date.min
     agreement_end = parse_api_date(agreement.get("valid_to"))
+
 
     raw_periods = []
     for rate in unit_rates:
         tariff_pence = rate.get("value_inc_vat")
         rate_start = parse_api_date(rate.get("valid_from"))
 
+
         if tariff_pence is None or rate_start is None:
             continue
+
 
         start_date = max(agreement_start, rate_start)
         if agreement_end is not None and start_date > agreement_end:
             continue
+
 
         raw_periods.append(
             {
@@ -152,13 +194,16 @@ def build_octopus_tariff_periods(agreement, unit_rates):
             }
         )
 
+
     raw_periods.sort(key=lambda period: period["start_date"])
+
 
     merged_periods = []
     for period in raw_periods:
         if merged_periods and merged_periods[-1]["start_date"] == period["start_date"]:
             merged_periods[-1] = period
             continue
+
 
         if (
             merged_periods
@@ -167,7 +212,9 @@ def build_octopus_tariff_periods(agreement, unit_rates):
         ):
             continue
 
+
         merged_periods.append(period)
+
 
     for index, period in enumerate(merged_periods):
         end_date = None
@@ -176,9 +223,13 @@ def build_octopus_tariff_periods(agreement, unit_rates):
         elif agreement_end is not None:
             end_date = agreement_end
 
+
         period["end_date"] = end_date
 
+
     return merged_periods
+
+
 
 
 def get_tado_last_tariff_checkpoint(tado):
@@ -186,12 +237,14 @@ def get_tado_last_tariff_checkpoint(tado):
     try:
         tariff_data = call_tado_method(tado, "get_eiq_tariffs", "getEIQTariffs")
 
+
         if isinstance(tariff_data, dict):
             tariffs = tariff_data.get("tariffs", [])
         elif isinstance(tariff_data, list):
             tariffs = tariff_data
         else:
             tariffs = []
+
 
         latest_start_date = None
         for tariff in tariffs:
@@ -203,20 +256,26 @@ def get_tado_last_tariff_checkpoint(tado):
                 or tariff.get("from_date")
             )
 
+
             if not start_value:
                 continue
+
 
             start_date = parse_api_date(start_value)
             if latest_start_date is None or start_date > latest_start_date:
                 latest_start_date = start_date
 
+
         if latest_start_date is not None:
             print(f"Last Tado tariff starts on: {latest_start_date.isoformat()}")
+
 
         return latest_start_date
     except Exception as e:
         print(f"Could not retrieve Tado tariff history: {e}")
         return None
+
+
 
 
 def discover_octopus_tariff_periods(
@@ -226,11 +285,13 @@ def discover_octopus_tariff_periods(
     account_details = get_octopus_account_details(api_key, account_number)
     agreements = get_octopus_gas_agreements(account_details, mprn, gas_serial_number)
 
+
     if not agreements:
         raise RuntimeError(
             "No matching gas agreements found in Octopus account details for the "
             "provided MPRN / gas serial number."
         )
+
 
     periods_to_sync = []
     sorted_agreements = sorted(
@@ -238,10 +299,12 @@ def discover_octopus_tariff_periods(
         key=lambda agreement: parse_api_date(agreement.get("valid_from")) or date.min,
     )
 
+
     for agreement in sorted_agreements:
         tariff_code = agreement.get("tariff_code") or agreement.get("tariffCode")
         if not tariff_code:
             continue
+
 
         product_code = agreement.get("product_code") or derive_product_code_from_tariff_code(
             tariff_code
@@ -249,13 +312,17 @@ def discover_octopus_tariff_periods(
         unit_rates = get_octopus_standard_unit_rates(api_key, product_code, tariff_code)
         agreement_periods = build_octopus_tariff_periods(agreement, unit_rates)
 
+
         for period in agreement_periods:
             if since_date is not None and period["start_date"] <= since_date:
                 continue
             periods_to_sync.append(period)
 
+
     periods_to_sync.sort(key=lambda period: period["start_date"])
     return periods_to_sync
+
+
 
 
 def sync_octopus_tariffs_to_tado(
@@ -271,9 +338,11 @@ def sync_octopus_tariffs_to_tado(
         since_date=last_tado_tariff_start,
     )
 
+
     if not tariff_periods:
         print("No Octopus tariff changes need to be synced to Tado")
         return []
+
 
     synced_periods = []
     for period in tariff_periods:
@@ -283,173 +352,118 @@ def sync_octopus_tariffs_to_tado(
             "unit": period["unit"],
         }
 
+
         if period["end_date"] is not None:
             payload["to_date"] = format_api_date(period["end_date"])
             payload["is_period"] = True
         else:
             payload["is_period"] = False
 
+
         result = call_tado_method(tado, "set_eiq_tariff", "setEIQTariff", **payload)
         print(f"Synced tariff period to Tado: {payload} -> {result}")
         synced_periods.append(payload)
 
+
     return synced_periods
 
 
+
+
+def _get_tado_readings(tado):
+    """Do not treat an API error as an empty history and initialise again."""
+    payload = call_tado_method(tado, "get_eiq_meter_readings", "getEIQMeterReadings")
+    if not isinstance(payload, dict) or not isinstance(payload.get("readings"), list):
+        raise RuntimeError("Unexpected Tado readings response; no update sent")
+    readings = payload["readings"]
+    for item in readings:
+        if item.get("reading") is None or not item.get("date"):
+            raise RuntimeError("Invalid Tado reading; no update sent")
+    return sorted(readings, key=lambda item: parse_api_date(item["date"]))
+
 def get_tado_last_meter_reading(tado):
-    """
-    Retrieves the last meter reading that was sent to Tado.
-
-    Returns: A tuple of (reading_value, datetime_of_reading) or (None, None) if no reading exists.
-    """
-    try:
-        # Get energy IQ status which includes meter reading info
-        eiq_data = call_tado_method(
-            tado, "get_eiq_meter_readings", "getEIQMeterReadings"
-        )
-
-        if eiq_data and isinstance(eiq_data, dict) and "readings" in eiq_data:
-            readings = eiq_data["readings"]
-            if readings and len(readings) > 0:
-                # The first reading in the list is the most recent
-                latest_reading = readings[0]
-                reading_value = latest_reading.get("reading")
-                reading_date = latest_reading.get("date")
-
-                if reading_value is not None and reading_date is not None:
-                    print(
-                        f"Last Tado meter reading: {reading_value} (date: {reading_date})"
-                    )
-                    return float(reading_value), reading_date
-    except Exception as e:
-        print(f"Could not retrieve last Tado meter reading: {e}")
-
-    return None, None
+    readings = _get_tado_readings(tado)
+    if not readings:
+        return None, None
+    latest = readings[-1]
+    return Decimal(str(latest["reading"])), latest["date"]
 
 
-def get_consumption_since_date(api_key, mprn, gas_serial_number, since_datetime):
-    """
-    Retrieves gas consumption from Octopus Energy API strictly after since_datetime.
-    """
-    if isinstance(since_datetime, str):
-        clean_str = since_datetime.replace("Z", "+00:00")
-        if "T" not in clean_str:
-            # Date-only from Tado: start querying from the NEXT day
-            parsed_date = date.fromisoformat(clean_str) + timedelta(days=1)
-            since_datetime = datetime.combine(parsed_date, datetime.min.time())
-        else:
-            since_datetime = datetime.fromisoformat(clean_str)
 
-    utc_iso = since_datetime.strftime("%Y-%m-%dT%H:%M:%SZ")
 
+def get_consumption_since_date(api_key, mprn, gas_serial_number, since_datetime, allow_leading_missing=False):
+    """Sum m3 AFTER the supplied end-of-day reading, THROUGH yesterday only."""
+    start_day = parse_api_date(since_datetime) + timedelta(days=1)
+    today = datetime.now(ZoneInfo("Europe/London")).date()
+    if start_day >= today:
+        return Decimal("0")
+    if (today - start_day).days > 730:
+        raise RuntimeError("The reference reading is over two years old. Establish a newer verified reference before continuing.")
+    local_zone = ZoneInfo("Europe/London")
+    def utc_midnight(day):
+        return datetime.combine(day, datetime.min.time(), local_zone).astimezone(timezone.utc).isoformat()
     base_url = (
         f"https://api.octopus.energy/v1/gas-meter-points/{mprn}/meters/"
         f"{gas_serial_number}/consumption/"
     )
-    
-    params = {
-        "period_from": utc_iso,
-        "group_by": "day",      # Gas meters do not support 'quarter'
-        "order_by": "period",
-    }
-    
-    consumption_delta = 0.0
+    params = {"period_from": utc_midnight(start_day), "period_to": utc_midnight(today),
+              "group_by": "day", "order_by": "period", "page_size": 25000}
+    total = Decimal("0")
     url = base_url
-
+    seen_days = set()
     while url:
-        # Pass params only on the initial call; subsequent paginated URLs already embed them
-        response = requests.get(
-            url,
-            auth=HTTPBasicAuth(api_key, ""),
-            params=params if url == base_url else None,
-            timeout=30,
-        )
+        response = requests.get(url, auth=HTTPBasicAuth(api_key, ""), params=params, timeout=60)
+        response.raise_for_status()
+        payload = response.json(parse_float=Decimal)
+        for item in payload["results"]:
+            interval_start = datetime.fromisoformat(item["interval_start"].replace("Z", "+00:00"))
+            interval_end = datetime.fromisoformat(item["interval_end"].replace("Z", "+00:00"))
+            if interval_start.tzinfo is None or interval_end.tzinfo is None:
+                raise RuntimeError("Octopus returned a timestamp without its timezone")
+            day = interval_start.astimezone(local_zone).date()
+            if day < start_day or day >= today:
+                continue
+            if (interval_start != datetime.combine(day, datetime.min.time(), local_zone)
+                    or interval_end != datetime.combine(day + timedelta(days=1), datetime.min.time(), local_zone)):
+                raise RuntimeError(f"Octopus returned a partial daily interval for {day}; retry later")
+            if day in seen_days:
+                raise RuntimeError(f"Duplicate Octopus day: {day}")
+            seen_days.add(day)
+            value = Decimal(str(item["consumption"]))
+            if not value.is_finite() or value < 0:
+                raise RuntimeError(f"Invalid Octopus consumption on {day}")
+            total += value
+        url, params = payload.get("next"), None
+    if allow_leading_missing and seen_days:
+        start_day = min(seen_days)
+    expected_days = (today - start_day).days
+    if len(seen_days) != expected_days:
+        raise RuntimeError("Octopus has missing days in the requested period; no update sent. Retry later.")
+    return total
 
-        if response.status_code == 200:
-            meter_readings = response.json()
-            results = meter_readings.get("results", [])
-            print(f"Octopus returned {len(results)} records since {utc_iso}")
-            
-            consumption_delta += sum(
-                interval.get("consumption", 0.0) for interval in results
-            )
-            url = meter_readings.get("next")
-        else:
-            raise RuntimeError(
-                f"Failed to retrieve Octopus consumption delta. "
-                f"MPRN: {mprn}, Gas serial number: {gas_serial_number}, "
-                f"Status code: {response.status_code}, Message: {response.text}"
-            )
-
-    return consumption_delta
 
 def get_meter_reading_total_consumption(api_key, mprn, gas_serial_number, tado=None):
-    """
-    Retrieves total gas consumption and calculates the delta since last Tado reading.
+    """Recalculate from the OLDEST saved reference, never yesterday's rounded total."""
+    readings = _get_tado_readings(tado) if tado is not None else []
+    if readings:
+        anchor = readings[0]
+        reference = Decimal(str(anchor["reading"]))
+        reference_day = parse_api_date(anchor["date"])
+    else:
+        # A new m3 series starts with the available two-year sum. This establishes
+        # one cumulative reading; it does not recreate historical daily readings.
+        today = datetime.now(ZoneInfo("Europe/London")).date()
+        reference_day = today - timedelta(days=731)
+        reference = Decimal("0")
+    delta = get_consumption_since_date(api_key, mprn, gas_serial_number, reference_day,
+                                       allow_leading_missing=not readings)
+    return reference + delta
 
-    Strategy:
-    1. If Tado has a previous reading, query Octopus for consumption SINCE that date
-    2. Add the delta to the previous reading to get the new total
-    3. If no previous reading exists, fall back to getting the last 2 years from Octopus
 
-    This approach works around the 2-year API limit by only syncing the delta,
-    allowing cumulative values to grow indefinitely in Tado without needing local cache.
-    """
-    if tado is not None:
-        # Try to get the last reading from Tado
-        last_tado_reading, last_tado_update = get_tado_last_meter_reading(tado)
-
-        if last_tado_reading is not None and last_tado_update is not None:
-            print(f"Using delta sync: last Tado reading was {last_tado_reading}")
-
-            # Get consumption since that date
-            consumption_delta = get_consumption_since_date(
-                api_key, mprn, gas_serial_number, last_tado_update
-            )
-
-            # New total = old total + new delta
-            total_consumption = last_tado_reading + consumption_delta
-            print(f"Consumption delta since last reading: {consumption_delta}")
-            print(f"New total consumption: {total_consumption}")
-
-            return total_consumption
-
-    # Fallback: Get the last 2 years of consumption if we can't retrieve Tado's last reading
-    print(
-        "No previous Tado reading found, falling back to last 2 years of Octopus data"
-    )
-    period_from = (datetime.now() - timedelta(days=730)).strftime("%Y-%m-%dT00:00:00Z")
-    url = (
-        f"https://api.octopus.energy/v1/gas-meter-points/{mprn}/meters/"
-        f"{gas_serial_number}/consumption/?group_by=day&period_from={period_from}"
-    )
-
-    total_consumption = 0.0
-
-    while url:
-        response = requests.get(url, auth=HTTPBasicAuth(api_key, ""))
-
-        if response.status_code == 200:
-            meter_readings = response.json()
-            total_consumption += sum(
-                interval["consumption"] for interval in meter_readings["results"]
-            )
-            url = meter_readings.get("next", "")
-        else:
-            raise RuntimeError(
-                "Failed to retrieve Octopus consumption data. "
-                f"MPRN: {mprn}, Gas serial number: {gas_serial_number}, "
-                f"Status code: {response.status_code}, Message: {response.text}"
-            )
-
-    print(
-        "Total consumption (fallback - all available Octopus data): "
-        f"{total_consumption}"
-    )
-    return total_consumption
 
 
 async def browser_login(url, username, password):
+
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -458,85 +472,90 @@ async def browser_login(url, username, password):
         context = await browser.new_context()
         page = await context.new_page()
 
+
         await page.goto(url)
+
 
         # Click the "Submit" button before login
         await page.wait_for_selector('text="Submit"', timeout=5000)
         await page.click('text="Submit"')
 
+
         # Wait for the login form to appear
         await page.wait_for_selector('input[name="loginId"]')
+
 
         # Replace with actual selectors for your site
         await page.fill('input[id="loginId"]', username)
         await page.fill('input[name="password"]', password)
 
+
         await page.click('button.c-btn--primary:has-text("Sign in")')
+
 
         # Optionally take a screenshot
         await page.screenshot(path="screenshot.png")
 
+
         await page.wait_for_selector(
             ".text-center.message-screen.b-bubble-screen__spaced", timeout=10000
         )
+
 
         # Take a screenshot (optional)
         await page.screenshot(path="after-message.png")
         await browser.close()
 
 
+
+
 def tado_login(username, password):
     tado = Tado(token_file_path="/tmp/tado_refresh_token")
 
+
     status = tado.device_activation_status()
+
 
     if status == "PENDING":
         url = tado.device_verification_url()
 
+
         asyncio.run(browser_login(url, username, password))
+
 
         tado.device_activation()
 
+
         status = tado.device_activation_status()
+
 
     if status == "COMPLETED":
         print("Login successful")
     else:
         print(f"Login status is {status}")
 
+
     return tado
 
 
+
+
 def send_reading_to_tado(username, password, reading):
-    """Sends the total consumption reading to Tado using its Energy IQ feature."""
-    tado = tado_login(username=username, password=password)
-    formatted_reading = int(round(float(reading), 2))
-    
-    result = call_tado_method(
-        tado,
-        "set_eiq_meter_readings",
-        "setEIQMeterReadings",
-        reading=formatted_reading,
-    )
-    print(f"Tado reading submission response: {result}")
+    send_reading_to_tado_client(tado_login(username, password), reading)
+
+
 
 
 def send_reading_to_tado_client(tado, reading, reading_date=None):
-    """Send the total consumption reading to an authenticated Tado client."""
     if reading_date is None:
-        # Default to yesterday's date since that is the last finalized Octopus day
-        reading_date = (date.today() - timedelta(days=1)).isoformat()
+        reading_date = (datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=1)).isoformat()
+    # Tado takes whole units. Fractions are recovered next run by recalculating
+    # from the same reference, rather than adding to this rounded submission.
+    formatted_reading = int(Decimal(str(reading)).to_integral_value(rounding=ROUND_FLOOR))
+    result = call_tado_method(tado, "set_eiq_meter_readings", "setEIQMeterReadings",
+                              reading=formatted_reading, date=reading_date)
+    print(f"Tado m3 reading submission response: {result}")
 
-    formatted_reading = int(round(float(reading), 2))
-
-    result = call_tado_method(
-        tado,
-        "set_eiq_meter_readings",
-        "setEIQMeterReadings",
-        reading=formatted_reading,
-        date=reading_date,
-    )
-    print(f"Tado reading submission response: {result}")
 
 def parse_args():
     """
@@ -546,9 +565,11 @@ def parse_args():
         description="Tado and Octopus API Interaction Script"
     )
 
+
     # Tado API arguments
     parser.add_argument("--tado-email", required=True, help="Tado account email")
     parser.add_argument("--tado-password", required=True, help="Tado account password")
+
 
     # Octopus API arguments
     parser.add_argument(
@@ -574,48 +595,36 @@ def parse_args():
         help="Also sync Octopus gas tariff periods to Tado Energy IQ.",
     )
 
+
     return parser.parse_args()
+
+
 
 
 def main():
     args = parse_args()
-
     tado = tado_login(args.tado_email, args.tado_password)
-
-    # 1. Fetch last Tado reading first to check the delta
-    last_tado_reading, last_tado_date = get_tado_last_meter_reading(tado)
-
-    # 2. Get consumption
-    consumption = get_meter_reading_total_consumption(
-        args.octopus_api_key, args.mprn, args.gas_serial_number, tado=tado
-    )
-
-    # 3. Only send if consumption has actually advanced beyond the last Tado reading
-    if last_tado_reading is not None and consumption <= last_tado_reading:
-        print(f"No new gas consumption recorded by Octopus beyond {last_tado_reading}. Skipping Tado update.")
+    last_reading, last_date = get_tado_last_meter_reading(tado)
+    reading_day = datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=1)
+    if last_date and parse_api_date(last_date) >= reading_day:
+        print("Tado already has a reading for this date or later. No update sent.")
+        return
+    total = get_meter_reading_total_consumption(args.octopus_api_key, args.mprn,
+                                               args.gas_serial_number, tado=tado)
+    whole_units = total.to_integral_value(rounding=ROUND_FLOOR)
+    if last_reading is not None and whole_units <= last_reading:
+        print("No new whole m3 to submit; fractional usage is retained by recalculation.")
     else:
-        # Send updated reading with yesterday's date (the date of the finalized consumption)
-        reading_date = (date.today() - timedelta(days=1)).isoformat()
-        send_reading_to_tado_client(tado, consumption, reading_date=reading_date)
-
+        send_reading_to_tado_client(tado, total, reading_day.isoformat())
     if args.update_tariff:
         if not args.octopus_account_number:
-            print(
-                "--update-tariff was enabled but no Octopus account number was "
-                "provided. Set OCTOPUS_ACCOUNT_NUMBER or use "
-                "--octopus-account-number."
-            )
+            print("Tariff sync requires --octopus-account-number")
         else:
-            try:
-                sync_octopus_tariffs_to_tado(
-                    tado,
-                    args.octopus_api_key,
-                    args.octopus_account_number,
-                    args.mprn,
-                    args.gas_serial_number,
-                )
-            except Exception as e:
-                print(f"Tariff sync failed: {e}")
+            sync_octopus_tariffs_to_tado(tado, args.octopus_api_key,
+                                        args.octopus_account_number, args.mprn,
+                                        args.gas_serial_number)
+
+
 
 
 if __name__ == "__main__":
