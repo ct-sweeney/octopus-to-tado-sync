@@ -392,72 +392,100 @@ def get_tado_last_meter_reading(tado):
 
 
 def get_consumption_since_date(api_key, mprn, gas_serial_number, since_datetime, allow_leading_missing=False):
-    """Sum m3 AFTER the supplied end-of-day reading, THROUGH yesterday only."""
+    """Return (m3, last complete day), stopping before gaps, never skipping them."""
     start_day = parse_api_date(since_datetime) + timedelta(days=1)
     today = datetime.now(ZoneInfo("Europe/London")).date()
     if start_day >= today:
-        return Decimal("0")
+        return Decimal("0"), None
     if (today - start_day).days > 730:
-        raise RuntimeError("The reference reading is over two years old. Establish a newer verified reference before continuing.")
+        raise RuntimeError("Reference is over two years old; establish a newer verified reference.")
     local_zone = ZoneInfo("Europe/London")
-    def utc_midnight(day):
-        return datetime.combine(day, datetime.min.time(), local_zone).astimezone(timezone.utc).isoformat()
-    base_url = (
-        f"https://api.octopus.energy/v1/gas-meter-points/{mprn}/meters/"
-        f"{gas_serial_number}/consumption/"
-    )
-    params = {"period_from": utc_midnight(start_day), "period_to": utc_midnight(today),
-              "group_by": "day", "order_by": "period", "page_size": 25000}
-    total = Decimal("0")
-    url = base_url
-    seen_days = set()
+    def boundary(day):
+        return datetime.combine(day, datetime.min.time(), local_zone).astimezone(timezone.utc)
+    begin, end = boundary(start_day), boundary(today)
+    url = (f"https://api.octopus.energy/v1/gas-meter-points/{mprn}/meters/"
+           f"{gas_serial_number}/consumption/")
+    # Raw half-hours let us detect partial days hidden by daily aggregation.
+    params = {"period_from": begin.isoformat(), "period_to": end.isoformat(),
+              "order_by": "period", "page_size": 25000}
+    slots, pages = {}, set()
     while url:
+        if url in pages:
+            raise RuntimeError("Repeated Octopus pagination URL")
+        pages.add(url)
         response = requests.get(url, auth=HTTPBasicAuth(api_key, ""), params=params, timeout=60)
         response.raise_for_status()
         payload = response.json(parse_float=Decimal)
         for item in payload["results"]:
-            interval_start = datetime.fromisoformat(item["interval_start"].replace("Z", "+00:00"))
-            interval_end = datetime.fromisoformat(item["interval_end"].replace("Z", "+00:00"))
-            if interval_start.tzinfo is None or interval_end.tzinfo is None:
-                raise RuntimeError("Octopus returned a timestamp without its timezone")
-            day = interval_start.astimezone(local_zone).date()
-            if day < start_day or day >= today:
+            a = datetime.fromisoformat(item["interval_start"].replace("Z", "+00:00"))
+            b = datetime.fromisoformat(item["interval_end"].replace("Z", "+00:00"))
+            if a.tzinfo is None or b.tzinfo is None:
+                raise RuntimeError("Octopus timestamp has no timezone")
+            a, b = a.astimezone(timezone.utc), b.astimezone(timezone.utc)
+            if b <= begin or a >= end:
                 continue
-            if (interval_start != datetime.combine(day, datetime.min.time(), local_zone)
-                    or interval_end != datetime.combine(day + timedelta(days=1), datetime.min.time(), local_zone)):
-                raise RuntimeError(f"Octopus returned a partial daily interval for {day}; retry later")
-            if day in seen_days:
-                raise RuntimeError(f"Duplicate Octopus day: {day}")
-            seen_days.add(day)
+            if a < begin or b > end or b - a != timedelta(minutes=30) or a.minute not in (0, 30) or a.second or a.microsecond:
+                raise RuntimeError(f"Unexpected Octopus interval: {a} to {b}")
+            if a in slots:
+                raise RuntimeError(f"Duplicate Octopus interval: {a}")
             value = Decimal(str(item["consumption"]))
             if not value.is_finite() or value < 0:
-                raise RuntimeError(f"Invalid Octopus consumption on {day}")
-            total += value
+                raise RuntimeError(f"Invalid Octopus consumption: {a}")
+            slots[a] = value
         url, params = payload.get("next"), None
-    if allow_leading_missing and seen_days:
-        start_day = min(seen_days)
-    expected_days = (today - start_day).days
-    if len(seen_days) != expected_days:
-        raise RuntimeError("Octopus has missing days in the requested period; no update sent. Retry later.")
-    return total
+    daily = {}
+    day = start_day
+    while day < today:
+        cursor, stop, expected = boundary(day), boundary(day + timedelta(days=1)), []
+        while cursor < stop:
+            expected.append(cursor)
+            cursor += timedelta(minutes=30)
+        if all(slot in slots for slot in expected):
+            daily[day] = sum((slots[slot] for slot in expected), Decimal("0"))
+        day += timedelta(days=1)
+    if allow_leading_missing:
+        if not daily:
+            print("No complete Octopus day available yet; skipping normally and retrying next run.")
+            return Decimal("0"), None
+        # Empty Tado history: use the most recent contiguous complete run in the
+        # recent window. Its cumulative starting offset is arbitrary.
+        latest = max(daily)
+        first = latest
+        while first - timedelta(days=1) in daily:
+            first -= timedelta(days=1)
+        total = sum((value for day, value in daily.items() if first <= day <= latest), Decimal("0"))
+        print(f"Initialising synthetic m3 reading from complete days {first} through {latest}; no historical backfill.")
+        return total, latest
+    total, through, day = Decimal("0"), None, start_day
+    while day < today and day in daily:
+        total += daily[day]
+        through = day
+        day += timedelta(days=1)
+    if day < today:
+        later = any(available > day for available in daily)
+        print(f"Waiting for missing/incomplete Octopus day {day}. "
+              + ("Later days exist; this gap blocks further progress until filled. " if later else "Recent data may still be arriving. ")
+              + "The next scheduled run will retry; missing usage is never treated as zero.")
+    if through:
+        print(f"Complete Octopus consumption available through {through}")
+    return total, through
 
 
 def get_meter_reading_total_consumption(api_key, mprn, gas_serial_number, tado=None):
-    """Recalculate from the OLDEST saved reference, never yesterday's rounded total."""
+    """Return (precise cumulative m3, actual end date) from a stable reference."""
     readings = _get_tado_readings(tado) if tado is not None else []
     if readings:
         anchor = readings[0]
         reference = Decimal(str(anchor["reading"]))
         reference_day = parse_api_date(anchor["date"])
+        print(f"Recalculating from saved m3 reference dated {reference_day}")
     else:
-        # A new m3 series starts with the available two-year sum. This establishes
-        # one cumulative reading; it does not recreate historical daily readings.
-        today = datetime.now(ZoneInfo("Europe/London")).date()
-        reference_day = today - timedelta(days=731)
+        reference_day = datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=31)
         reference = Decimal("0")
-    delta = get_consumption_since_date(api_key, mprn, gas_serial_number, reference_day,
-                                       allow_leading_missing=not readings)
-    return reference + delta
+        print("No Tado history: finding recent complete data in the last 30 days")
+    delta, through = get_consumption_since_date(api_key, mprn, gas_serial_number, reference_day,
+                                               allow_leading_missing=not readings)
+    return reference + delta, through
 
 
 
@@ -602,20 +630,24 @@ def parse_args():
 
 
 def main():
+    print("Tado-Octopus m3 patch v2: delayed-data handling enabled")
     args = parse_args()
     tado = tado_login(args.tado_email, args.tado_password)
     last_reading, last_date = get_tado_last_meter_reading(tado)
-    reading_day = datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=1)
-    if last_date and parse_api_date(last_date) >= reading_day:
-        print("Tado already has a reading for this date or later. No update sent.")
+    yesterday = datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=1)
+    if last_date and parse_api_date(last_date) >= yesterday:
+        print("Tado already has a reading for yesterday or later; nothing to send.")
         return
-    total = get_meter_reading_total_consumption(args.octopus_api_key, args.mprn,
-                                               args.gas_serial_number, tado=tado)
-    whole_units = total.to_integral_value(rounding=ROUND_FLOOR)
-    if last_reading is not None and whole_units <= last_reading:
-        print("No new whole m3 to submit; fractional usage is retained by recalculation.")
+    total, reading_day = get_meter_reading_total_consumption(
+        args.octopus_api_key, args.mprn, args.gas_serial_number, tado=tado)
+    if reading_day is None or (last_date and reading_day <= parse_api_date(last_date)):
+        print("No newer complete consumption available. Skipping successfully; next run will retry.")
     else:
-        send_reading_to_tado_client(tado, total, reading_day.isoformat())
+        whole_units = total.to_integral_value(rounding=ROUND_FLOOR)
+        if last_reading is not None and whole_units <= last_reading:
+            print("No new whole m3 to submit; fractions will be recovered by recalculation.")
+        else:
+            send_reading_to_tado_client(tado, total, reading_day.isoformat())
     if args.update_tariff:
         if not args.octopus_account_number:
             print("Tariff sync requires --octopus-account-number")
