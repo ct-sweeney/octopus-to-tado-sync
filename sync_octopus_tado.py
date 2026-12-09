@@ -476,9 +476,10 @@ def get_meter_reading_total_consumption(api_key, mprn, gas_serial_number, tado=N
     readings = _get_tado_readings(tado) if tado is not None else []
     if readings:
         anchor = readings[0]
-        reference = Decimal(str(anchor["reading"]))
+        # Tado stores integer readings as tenths of m3 (e.g. 2310 = 231.0 m3)
+        reference = Decimal(str(anchor["reading"])) / Decimal("10")
         reference_day = parse_api_date(anchor["date"])
-        print(f"Recalculating from saved m3 reference dated {reference_day}")
+        print(f"Recalculating from saved m3 reference dated {reference_day} ({reference} m3)")
     else:
         reference_day = datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=31)
         reference = Decimal("0")
@@ -486,6 +487,7 @@ def get_meter_reading_total_consumption(api_key, mprn, gas_serial_number, tado=N
     delta, through = get_consumption_since_date(api_key, mprn, gas_serial_number, reference_day,
                                                allow_leading_missing=not readings)
     return reference + delta, through
+
 
 
 
@@ -577,9 +579,8 @@ def send_reading_to_tado(username, password, reading):
 def send_reading_to_tado_client(tado, reading, reading_date=None):
     if reading_date is None:
         reading_date = (datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=1)).isoformat()
-    # Tado takes whole units. Fractions are recovered next run by recalculating
-    # from the same reference, rather than adding to this rounded submission.
-    formatted_reading = int(Decimal(str(reading)).to_integral_value(rounding=ROUND_FLOOR))
+    # Multiply by 10 so Tado's tenths-of-m3 parser records exact 0.1 m3 precision
+    formatted_reading = int((Decimal(str(reading)) * Decimal("10")).to_integral_value(rounding=ROUND_FLOOR))
     result = call_tado_method(tado, "set_eiq_meter_readings", "setEIQMeterReadings",
                               reading=formatted_reading, date=reading_date)
     print(f"Tado m3 reading submission response: {result}")
