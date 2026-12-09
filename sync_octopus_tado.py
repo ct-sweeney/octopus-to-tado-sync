@@ -632,7 +632,6 @@ def parse_args():
 
 
 def main():
-    print("Tado-Octopus m3 patch v2: delayed-data handling enabled")
     args = parse_args()
     tado = tado_login(args.tado_email, args.tado_password)
     last_reading, last_date = get_tado_last_meter_reading(tado)
