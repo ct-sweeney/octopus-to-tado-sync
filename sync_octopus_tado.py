@@ -579,12 +579,15 @@ def send_reading_to_tado(username, password, reading):
 def send_reading_to_tado_client(tado, reading, reading_date=None):
     if reading_date is None:
         reading_date = (datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=1)).isoformat()
-    # Multiply by 10 so Tado's tenths-of-m3 parser records exact 0.1 m3 precision
     formatted_reading = int((Decimal(str(reading)) * Decimal("10")).to_integral_value(rounding=ROUND_FLOOR))
-    result = call_tado_method(tado, "set_eiq_meter_readings", "setEIQMeterReadings",
-                              reading=formatted_reading, date=reading_date)
+    result = call_tado_method(
+        tado,
+        "set_eiq_meter_readings",
+        "setEIQMeterReadings",
+        reading=formatted_reading,
+        date=reading_date,
+    )
     print(f"Tado m3 reading submission response: {result}")
-
 
 def parse_args():
     """
@@ -628,34 +631,40 @@ def parse_args():
     return parser.parse_args()
 
 
-
-
 def main():
     print("Tado-Octopus m3 patch v2: delayed-data handling enabled")
     args = parse_args()
     tado = tado_login(args.tado_email, args.tado_password)
     last_reading, last_date = get_tado_last_meter_reading(tado)
     yesterday = datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=1)
+
     if last_date and parse_api_date(last_date) >= yesterday:
         print("Tado already has a reading for yesterday or later; nothing to send.")
-        return
-    total, reading_day = get_meter_reading_total_consumption(
-        args.octopus_api_key, args.mprn, args.gas_serial_number, tado=tado)
-    if reading_day is None or (last_date and reading_day <= parse_api_date(last_date)):
-        print("No newer complete consumption available. Skipping successfully; next run will retry.")
     else:
-        whole_units = total.to_integral_value(rounding=ROUND_FLOOR)
-        if last_reading is not None and whole_units <= last_reading:
-            print("No new whole m3 to submit; fractions will be recovered by recalculation.")
+        total, reading_day = get_meter_reading_total_consumption(
+            args.octopus_api_key, args.mprn, args.gas_serial_number, tado=tado
+        )
+        if reading_day is None or (last_date and reading_day <= parse_api_date(last_date)):
+            print("No newer complete consumption available. Skipping successfully; next run will retry.")
         else:
-            send_reading_to_tado_client(tado, total, reading_day.isoformat())
+            scaled_units = (total * Decimal("10")).to_integral_value(rounding=ROUND_FLOOR)
+            if last_reading is not None and scaled_units <= last_reading:
+                print("No new 0.1 m3 to submit; fractions will be recovered by recalculation.")
+            else:
+                send_reading_to_tado_client(tado, total, reading_day.isoformat())
+
     if args.update_tariff:
         if not args.octopus_account_number:
             print("Tariff sync requires --octopus-account-number")
         else:
-            sync_octopus_tariffs_to_tado(tado, args.octopus_api_key,
-                                        args.octopus_account_number, args.mprn,
-                                        args.gas_serial_number)
+            sync_octopus_tariffs_to_tado(
+                tado,
+                args.octopus_api_key,
+                args.octopus_account_number,
+                args.mprn,
+                args.gas_serial_number,
+            )
+
 
 
 
