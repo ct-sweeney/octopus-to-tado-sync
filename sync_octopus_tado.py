@@ -476,8 +476,8 @@ def get_meter_reading_total_consumption(api_key, mprn, gas_serial_number, tado=N
     readings = _get_tado_readings(tado) if tado is not None else []
     if readings:
         anchor = readings[0]
-        # Tado stores integer readings as tenths of m3 (e.g. 2310 = 231.0 m3)
-        reference = Decimal(str(anchor["reading"])) / Decimal("10")
+        # Tado stores integer API readings as hundredths of m3 (e.g. 23100 = 231.00 m3)
+        reference = Decimal(str(anchor["reading"])) / Decimal("100")
         reference_day = parse_api_date(anchor["date"])
         print(f"Recalculating from saved m3 reference dated {reference_day} ({reference} m3)")
     else:
@@ -573,13 +573,11 @@ def tado_login(username, password):
 def send_reading_to_tado(username, password, reading):
     send_reading_to_tado_client(tado_login(username, password), reading)
 
-
-
-
 def send_reading_to_tado_client(tado, reading, reading_date=None):
     if reading_date is None:
         reading_date = (datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=1)).isoformat()
-    formatted_reading = int((Decimal(str(reading)) * Decimal("10")).to_integral_value(rounding=ROUND_FLOOR))
+    # Multiply by 100 so Tado's hundredths-of-m3 parser records exact 0.01 m3 precision
+    formatted_reading = int((Decimal(str(reading)) * Decimal("100")).to_integral_value(rounding=ROUND_FLOOR))
     result = call_tado_method(
         tado,
         "set_eiq_meter_readings",
@@ -646,11 +644,11 @@ def main():
         if reading_day is None or (last_date and reading_day <= parse_api_date(last_date)):
             print("No newer complete consumption available. Skipping successfully; next run will retry.")
         else:
-            scaled_units = (total * Decimal("10")).to_integral_value(rounding=ROUND_FLOOR)
-            if last_reading is not None and scaled_units <= last_reading:
-                print("No new 0.1 m3 to submit; fractions will be recovered by recalculation.")
-            else:
-                send_reading_to_tado_client(tado, total, reading_day.isoformat())
+            scaled_units = (total * Decimal("100")).to_integral_value(rounding=ROUND_FLOOR)
+        if last_reading is not None and scaled_units <= last_reading:
+            print("No new 0.01 m3 to submit; fractions will be recovered by recalculation.")
+        else:
+            send_reading_to_tado_client(tado, total, reading_day.isoformat())
 
     if args.update_tariff:
         if not args.octopus_account_number:
