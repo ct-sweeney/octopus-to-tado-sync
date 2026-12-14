@@ -645,10 +645,10 @@ def main():
             print("No newer complete consumption available. Skipping successfully; next run will retry.")
         else:
             scaled_units = (total * Decimal("100")).to_integral_value(rounding=ROUND_FLOOR)
-        if last_reading is not None and scaled_units <= last_reading:
-            print("No new 0.01 m3 to submit; fractions will be recovered by recalculation.")
-        else:
-            send_reading_to_tado_client(tado, total, reading_day.isoformat())
+            if last_reading is not None and scaled_units <= last_reading:
+                print("No new 0.01 m3 to submit; fractions will be recovered by recalculation.")
+            else:
+                send_reading_to_tado_client(tado, total, reading_day.isoformat())
 
     if args.update_tariff:
         if not args.octopus_account_number:
