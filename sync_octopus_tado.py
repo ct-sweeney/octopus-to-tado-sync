@@ -414,18 +414,18 @@ def get_consumption_since_date(api_key, mprn, gas_serial_number, since_datetime,
 
 
 def get_meter_reading_total_consumption(api_key, mprn, gas_serial_number, tado=None):
-    """Return (precise cumulative m3, actual end date) from a stable reference."""
+    """Return (cumulative whole-m3 float/Decimal, actual end date) from a stable reference."""
     readings = _get_tado_readings(tado) if tado is not None else []
     if readings:
         anchor = readings[0]
-        # Tado stores integer API readings as hundredths of m3 (e.g. 23100 = 231.00 m3)
-        reference = Decimal(str(anchor["reading"])) / Decimal("100")
+        # Tado expects whole m3 integers (no 100x scaling)
+        reference = Decimal(str(anchor["reading"]))
         reference_day = parse_api_date(anchor["date"])
         print(f"Recalculating from saved m3 reference dated {reference_day} ({reference} m3)")
     else:
         reference_day = datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=31)
         reference = Decimal("0")
-        print("No Tado history: finding recent complete data in the last 30 days")
+        print("No Tado history: finding recent data in the last 30 days")
     delta, through = get_consumption_since_date(
         api_key, mprn, gas_serial_number, reference_day, allow_leading_missing=not readings
     )
@@ -440,11 +440,9 @@ async def browser_login(url, username, password):
 
         await page.goto(url)
 
-        # Click the "Submit" button before login
         await page.wait_for_selector('text="Submit"', timeout=5000)
         await page.click('text="Submit"')
 
-        # Wait for the login form to appear
         await page.wait_for_selector('input[name="loginId"]')
 
         await page.fill('input[id="loginId"]', username)
@@ -491,8 +489,8 @@ def send_reading_to_tado(username, password, reading):
 def send_reading_to_tado_client(tado, reading, reading_date=None):
     if reading_date is None:
         reading_date = (datetime.now(ZoneInfo("Europe/London")).date() - timedelta(days=1)).isoformat()
-    # Multiply by 100 so Tado's hundredths-of-m3 parser records exact 0.01 m3 precision
-    formatted_reading = int((Decimal(str(reading)) * Decimal("100")).to_integral_value(rounding=ROUND_FLOOR))
+    # Send whole cubic metres (integer, no decimals) matching Tado Energy IQ API expectations
+    formatted_reading = int(Decimal(str(reading)).to_integral_value(rounding=ROUND_FLOOR))
     result = call_tado_method(
         tado,
         "set_eiq_meter_readings",
@@ -511,11 +509,8 @@ def parse_args():
         description="Tado and Octopus API Interaction Script"
     )
 
-    # Tado API arguments
     parser.add_argument("--tado-email", required=True, help="Tado account email")
     parser.add_argument("--tado-password", required=True, help="Tado account password")
-
-    # Octopus API arguments
     parser.add_argument(
         "--mprn",
         required=True,
@@ -557,9 +552,9 @@ def main():
         if reading_day is None or (last_date and reading_day <= parse_api_date(last_date)):
             print("No newer consumption available. Skipping successfully; next run will retry.")
         else:
-            scaled_units = (total * Decimal("100")).to_integral_value(rounding=ROUND_FLOOR)
-            if last_reading is not None and scaled_units <= last_reading:
-                print("No new 0.01 m3 to submit; fractions will be recovered by recalculation.")
+            whole_units = total.to_integral_value(rounding=ROUND_FLOOR)
+            if last_reading is not None and whole_units <= last_reading:
+                print("No new whole m3 to submit; fractions will be recovered by recalculation.")
             else:
                 send_reading_to_tado_client(tado, total, reading_day.isoformat())
 
